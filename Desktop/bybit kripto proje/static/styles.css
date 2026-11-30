@@ -253,7 +253,7 @@ body::before {
 }
 
 .stat-value {
-    font-size: 3rem !important; /* Daha büyük */
+    font-size: 1.6rem !important; 
     font-weight: 800 !important; /* Daha kalın */
     background: linear-gradient(135deg, var(--primary-color), #764ba2) !important;
     -webkit-background-clip: text !important;

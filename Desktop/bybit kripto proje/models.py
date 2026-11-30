@@ -74,8 +74,8 @@ class User(UserMixin, db.Model):
     def increment_usage(self):
         """Kullanım sayacını artır"""
         self.reset_daily_usage()
-        self.daily_analyses += 1
-        self.total_analyses += 1
+        self.daily_analyses = (self.daily_analyses or 0) + 1
+        self.total_analyses = (self.total_analyses or 0) + 1
         db.session.commit()
 
 

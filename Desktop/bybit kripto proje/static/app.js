@@ -42,7 +42,7 @@ function addPortfolioItem() {
         </datalist>
         <label class="mt-2">Miktar</label>
         <input type="number" class="form-control coin-amount" placeholder="5" step="0.000001">
-        <label class="mt-2">Girdi Fiyatı (Opsiyonel)</label>
+        <label class="mt-2">Fiyat (borsadan alınamazsa kullanılır)</label>
         <input type="number" class="form-control coin-price" placeholder="Auto" step="0.01">
         <button class="btn btn-sm btn-danger mt-2" onclick="this.parentElement.remove()">
             <i class="bi bi-trash"></i> Sil

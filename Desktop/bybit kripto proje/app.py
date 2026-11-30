@@ -6,13 +6,13 @@ Ana Flask uygulaması
 from flask import Flask, render_template, request, jsonify, session
 from flask_login import LoginManager, login_required, current_user
 import os
-import re
 import secrets
 from dotenv import load_dotenv
 from models import db, User
 from auth import init_auth
 from payment import init_payment
 from secret_box import SecretBox
+from validation import check_body
 from services.bybit_service import BybitService
 from services.risk_analyzer import RiskAnalyzer
 from services.portfolio_manager import PortfolioManager
@@ -38,13 +38,6 @@ app.config.update(
     REMEMBER_COOKIE_SECURE=bool(os.getenv('RENDER')),
 )
 secret_box = SecretBox(app.secret_key)
-
-SYMBOL = re.compile(r'^[A-Z0-9]{1,20}$')
-
-
-def valid_symbols(items):
-    return all(isinstance(i, dict) and SYMBOL.match(str(i.get('symbol', '')).upper()) for i in items)
-
 
 def server_error():
     """Ayrıntı günlüğe yazılır, kullanıcıya gösterilmez."""
@@ -108,6 +101,18 @@ leverage_analyzer = LeverageAnalyzer(bybit_service, risk_analyzer)
 position_sizer = PositionSizer(bybit_service, risk_analyzer)
 
 
+@app.before_request
+def validate_json():
+    """JSON alan uçların gövdesini hesaplara ulaşmadan denetler."""
+    if request.method != 'POST' or not request.path.startswith('/api/') or request.path == '/api/disconnect-bybit':
+        return None
+    try:
+        check_body(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    return None
+
+
 @app.route('/')
 def index():
     """Ana sayfa"""
@@ -148,8 +153,6 @@ def analyze_portfolio():
         
         if not portfolio:
             return jsonify({'success': False, 'error': 'Portföy boş'}), 400
-        if not valid_symbols(portfolio):
-            return jsonify({'success': False, 'error': 'Geçersiz coin sembolü'}), 400
         
         # Analiz yap
         analysis = portfolio_manager.analyze_portfolio(portfolio)
@@ -184,13 +187,12 @@ def suggest_rebalancing():
     try:
         data = request.get_json()
         portfolio = data.get('portfolio', [])
-        if not portfolio or not valid_symbols(portfolio):
+        if not portfolio:
             return jsonify({'success': False, 'error': 'Geçersiz portföy'}), 400
         risk_profile = data.get('risk_profile', 'balanced')
-        target_allocation = data.get('target_allocation', None)
         
         suggestions = portfolio_manager.suggest_rebalancing(
-            portfolio, risk_profile, target_allocation
+            portfolio, risk_profile
         )
         
         return jsonify({
@@ -241,8 +243,6 @@ def analyze_leverage():
         
         if not positions:
             return jsonify({'success': False, 'error': 'Pozisyon listesi boş'}), 400
-        if not valid_symbols(positions):
-            return jsonify({'success': False, 'error': 'Geçersiz coin sembolü'}), 400
         if not total_balance > 0:
             return jsonify({'success': False, 'error': 'Hesap bakiyesi sıfırdan büyük olmalı'}), 400
         
@@ -291,7 +291,7 @@ def calculate_position_size():
         leverage = int(data.get('leverage', 1))
         stop_loss_percentage = data.get('stop_loss_percentage', None)
         
-        if not SYMBOL.match(symbol) or not account_balance > 0:
+        if not symbol or account_balance <= 0:
             return jsonify({'success': False, 'error': 'Geçersiz parametreler'}), 400
         
         result = position_sizer.calculate_optimal_position_size(
