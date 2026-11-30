@@ -154,9 +154,9 @@ function displayPortfolioResults(data) {
                         </div>
                     </div>
                     <div class="col-md-6">
-                        <p><strong>Volatilite Skoru:</strong> ${data.risk_analysis.volatility_score}/100</p>
+                        <p><strong>Volatilite Skoru:</strong> ${data.risk_analysis.volatility_score === null ? 'veri yok' : data.risk_analysis.volatility_score + '/100'}</p>
                         <div class="progress mb-2">
-                            <div class="progress-bar bg-warning" style="width: ${data.risk_analysis.volatility_score}%"></div>
+                            <div class="progress-bar bg-warning" style="width: ${data.risk_analysis.volatility_score ?? 0}%"></div>
                         </div>
                     </div>
                 </div>
@@ -178,7 +178,7 @@ function displayPortfolioResults(data) {
     `;
     
     data.portfolio.forEach(item => {
-        const vol = data.coin_volatilities[item.symbol] || 'N/A';
+        const vol = data.coin_volatilities[item.symbol] ?? 'veri yok';
         html += `
             <tr>
                 <td><strong>${item.symbol}</strong></td>
@@ -197,10 +197,14 @@ function displayPortfolioResults(data) {
                 </div>
     `;
     
-    // Son güncelleme zamanı
-    if (data.last_updated) {
-        html += `<div class="text-muted text-end mt-2"><small>Son güncelleme: ${data.last_updated}</small></div>`;
+    if (data.unpriced && data.unpriced.length > 0) {
+        html += `<div class="alert alert-warning">Fiyatı bulunamadığı için hesaba katılmayan: ${data.unpriced.join(', ')}</div>`;
     }
+    if (data.risk_analysis.missing.length > 0) {
+        html += '<div class="alert alert-warning">Volatilite verisi alınamadı; risk skoru kalan bileşenlerle hesaplandı.</div>';
+    }
+    
+    html += `<div class="text-muted text-end mt-2"><small>Son güncelleme: ${data.last_updated}</small></div>`;
     
     html += `
                 <div class="mt-3">
@@ -209,7 +213,7 @@ function displayPortfolioResults(data) {
                     </button>
                     <label class="ms-3">
                         <input type="checkbox" id="auto-refresh-portfolio" onchange="toggleAutoRefreshPortfolio()">
-                        Otomatik güncelleme (5 saniye)
+                        Otomatik güncelleme (60 saniye)
                     </label>
                 </div>
             </div>
@@ -367,7 +371,7 @@ function displayLeverageResults(data) {
             const alertClass = warning.severity === 'CRITICAL' ? 'danger-box' : 'warning-box';
             html += `
                 <div class="${alertClass}">
-                    <strong>${warning.type.replace('_', ' ')}</strong>
+                    <strong>${warning.type.replaceAll('_', ' ')}</strong>
                     <p>${warning.message}</p>
                     ${warning.recommendation ? `<p><strong>Öneri:</strong> ${warning.recommendation}</p>` : ''}
                 </div>
@@ -384,7 +388,7 @@ function displayLeverageResults(data) {
     }
     
     // Pozisyon detayları
-    html += '<h5 class="mt-3">Pozisyon Detayları (Gerçek Zamanlı)</h5>';
+    html += '<h5 class="mt-3">Pozisyon Detayları</h5>';
     html += '<div class="table-responsive"><table class="table table-striped"><thead><tr><th>Coin</th><th>Kaldıraç</th><th>Pozisyon</th><th>Margin</th><th>PnL</th><th>PnL %</th><th>Liquidation</th><th>Mesafe</th><th>Risk</th></tr></thead><tbody>';
     
     data.positions_analysis.forEach(pos => {
@@ -455,7 +459,7 @@ function displayLeverageResults(data) {
                     </button>
                     <label class="ms-3">
                         <input type="checkbox" id="auto-refresh-leverage" onchange="toggleAutoRefreshLeverage()">
-                        Otomatik güncelleme (5 saniye)
+                        Otomatik güncelleme (60 saniye)
                     </label>
                 </div>
             </div>
@@ -487,7 +491,7 @@ function startLeverageAutoRefresh() {
     stopLeverageAutoRefresh(); // Önceki interval'i temizle
     leverageAutoRefreshInterval = setInterval(() => {
         analyzeLeverage();
-    }, 5000); // 5 saniyede bir güncelle
+    }, 60000); // Her yenileme günlük haktan düşer
 }
 
 function stopLeverageAutoRefresh() {
@@ -510,7 +514,7 @@ function startPortfolioAutoRefresh() {
     stopPortfolioAutoRefresh();
     portfolioAutoRefreshInterval = setInterval(() => {
         analyzePortfolio();
-    }, 5000); // 5 saniyede bir güncelle
+    }, 60000); // Her yenileme günlük haktan düşer
 }
 
 function stopPortfolioAutoRefresh() {
@@ -729,27 +733,6 @@ async function connectBybit() {
                 errorHtml += '<div class="mt-2 p-2 bg-light border rounded"><strong>💡 Çözüm:</strong><br>' + data.suggestion + '</div>';
             }
             
-            // Yaygın hata çözümleri
-            if (data.error_code === '10006' || data.error.includes('IP')) {
-                errorHtml += '<div class="mt-2 p-2 bg-warning bg-opacity-25 border rounded">';
-                errorHtml += '<strong>📝 Nasıl Düzeltilir:</strong><ol class="mb-0">';
-                errorHtml += '<li>Bybit API Management sayfasına gidin</li>';
-                errorHtml += '<li>API Key\'inizi bulun</li>';
-                errorHtml += '<li>"Edit" butonuna tıklayın</li>';
-                errorHtml += '<li>IP kısıtlamasını kaldırın veya kendi IP\'nizi ekleyin</li>';
-                errorHtml += '<li>Google\'da "what is my ip" yazarak IP\'nizi öğrenin</li>';
-                errorHtml += '</ol></div>';
-            }
-            
-            if (data.error_code === '33004' || data.error.includes('izin')) {
-                errorHtml += '<div class="mt-2 p-2 bg-warning bg-opacity-25 border rounded">';
-                errorHtml += '<strong>📝 Gerekli İzinler:</strong><ul class="mb-0">';
-                errorHtml += '<li>Unified Trading > Contract > Positions ✓</li>';
-                errorHtml += '<li>Unified Trading > SPOT > Trade ✓</li>';
-                errorHtml += '<li>Assets > Wallet > Account Transfer ✓</li>';
-                errorHtml += '</ul></div>';
-            }
-            
             errorHtml += '</div>';
             statusDiv.innerHTML = errorHtml;
             showNotification(data.error, 'error');
@@ -864,7 +847,7 @@ function displayBybitPositions(data) {
                 <tr>
                     <td><strong>${pos.symbol}</strong></td>
                     <td>${pos.amount.toFixed(6)}</td>
-                    <td>${pos.available.toFixed(6)}</td>
+                    <td>${pos.available === null ? 'bilinmiyor' : pos.available.toFixed(6)}</td>
                 </tr>
             `;
         });

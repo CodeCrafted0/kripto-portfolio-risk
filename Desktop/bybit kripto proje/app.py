@@ -4,27 +4,57 @@ Ana Flask uygulaması
 """
 
 from flask import Flask, render_template, request, jsonify, session
-from flask_cors import CORS
 from flask_login import LoginManager, login_required, current_user
 import os
+import re
 import secrets
 from dotenv import load_dotenv
 from models import db, User
 from auth import init_auth
 from payment import init_payment
-from extensions import mail
+from secret_box import SecretBox
 from services.bybit_service import BybitService
 from services.risk_analyzer import RiskAnalyzer
 from services.portfolio_manager import PortfolioManager
 from services.leverage_analyzer import LeverageAnalyzer
 from services.position_sizer import PositionSizer
-from services.bybit_private_api import BybitPrivateAPI
+from services.bybit_private_api import BybitPrivateAPI, BybitError
 
 # Environment variables
 load_dotenv()
 
 app = Flask(__name__)
-app.secret_key = os.getenv('SECRET_KEY', secrets.token_hex(16))
+app.secret_key = os.getenv('SECRET_KEY') or secrets.token_hex(32)
+if not os.getenv('SECRET_KEY'):
+    print('UYARI: SECRET_KEY yok; oturumlar her yeniden başlatmada düşer.')
+
+# Oturum çerezi: JavaScript okuyamaz, başka siteden gönderilmez, yayında yalnızca HTTPS.
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=bool(os.getenv('RENDER')),
+    REMEMBER_COOKIE_HTTPONLY=True,
+    REMEMBER_COOKIE_SAMESITE='Lax',
+    REMEMBER_COOKIE_SECURE=bool(os.getenv('RENDER')),
+)
+secret_box = SecretBox(app.secret_key)
+
+SYMBOL = re.compile(r'^[A-Z0-9]{1,20}$')
+
+
+def valid_symbols(items):
+    return all(isinstance(i, dict) and SYMBOL.match(str(i.get('symbol', '')).upper()) for i in items)
+
+
+def server_error():
+    """Ayrıntı günlüğe yazılır, kullanıcıya gösterilmez."""
+    app.logger.exception('Beklenmeyen hata')
+    return jsonify({'success': False, 'error': 'Beklenmeyen bir hata oluştu.'}), 500
+
+
+def bybit_keys():
+    return (secret_box.open(session.get('bybit_api_key')),
+            secret_box.open(session.get('bybit_api_secret')))
 
 # Database configuration
 database_url = os.getenv('DATABASE_URL')
@@ -50,13 +80,8 @@ app.config['MAIL_PASSWORD'] = os.getenv('MAIL_PASSWORD', '')
 mail_username_env = os.getenv('MAIL_USERNAME', '')
 app.config['MAIL_DEFAULT_SENDER'] = os.getenv('MAIL_DEFAULT_SENDER', mail_username_env)
 
-# SMTP timeout ayarları (Render için)
-app.config['MAIL_TIMEOUT'] = 10  # 10 saniye timeout
-
 # Initialize extensions
 db.init_app(app)
-mail.init_app(app)
-CORS(app)
 
 # Flask-Login setup
 login_manager = LoginManager()
@@ -67,7 +92,7 @@ login_manager.login_message_category = 'info'
 
 @login_manager.user_loader
 def load_user(user_id):
-    return User.query.get(int(user_id))
+    return db.session.get(User, int(user_id))
 
 # Initialize authentication
 init_auth(app)
@@ -96,8 +121,14 @@ def get_prices():
         symbols = request.args.get('symbols', 'BTC,ETH,BNB,SOL,ADA').split(',')
         prices = bybit_service.get_prices(symbols)
         return jsonify({'success': True, 'data': prices})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except RuntimeError as e:
+        if isinstance(e, BybitError):
+            return jsonify({'success': False, 'error': str(e)}), 502
+        return server_error()
+    except Exception:
+        return server_error()
 
 
 @app.route('/api/analyze', methods=['POST'])
@@ -117,6 +148,8 @@ def analyze_portfolio():
         
         if not portfolio:
             return jsonify({'success': False, 'error': 'Portföy boş'}), 400
+        if not valid_symbols(portfolio):
+            return jsonify({'success': False, 'error': 'Geçersiz coin sembolü'}), 400
         
         # Analiz yap
         analysis = portfolio_manager.analyze_portfolio(portfolio)
@@ -135,8 +168,14 @@ def analyze_portfolio():
                 'total': current_user.total_analyses
             }
         })
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except RuntimeError as e:
+        if isinstance(e, BybitError):
+            return jsonify({'success': False, 'error': str(e)}), 502
+        return server_error()
+    except Exception:
+        return server_error()
 
 
 @app.route('/api/suggest-rebalancing', methods=['POST'])
@@ -145,6 +184,8 @@ def suggest_rebalancing():
     try:
         data = request.get_json()
         portfolio = data.get('portfolio', [])
+        if not portfolio or not valid_symbols(portfolio):
+            return jsonify({'success': False, 'error': 'Geçersiz portföy'}), 400
         risk_profile = data.get('risk_profile', 'balanced')
         target_allocation = data.get('target_allocation', None)
         
@@ -156,8 +197,14 @@ def suggest_rebalancing():
             'success': True,
             'data': suggestions
         })
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except RuntimeError as e:
+        if isinstance(e, BybitError):
+            return jsonify({'success': False, 'error': str(e)}), 502
+        return server_error()
+    except Exception:
+        return server_error()
 
 
 @app.route('/api/market-data/<symbol>', methods=['GET'])
@@ -166,8 +213,14 @@ def get_market_data(symbol):
     try:
         data = bybit_service.get_market_data(symbol)
         return jsonify({'success': True, 'data': data})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except RuntimeError as e:
+        if isinstance(e, BybitError):
+            return jsonify({'success': False, 'error': str(e)}), 502
+        return server_error()
+    except Exception:
+        return server_error()
 
 
 @app.route('/api/analyze-leverage', methods=['POST'])
@@ -188,6 +241,10 @@ def analyze_leverage():
         
         if not positions:
             return jsonify({'success': False, 'error': 'Pozisyon listesi boş'}), 400
+        if not valid_symbols(positions):
+            return jsonify({'success': False, 'error': 'Geçersiz coin sembolü'}), 400
+        if not total_balance > 0:
+            return jsonify({'success': False, 'error': 'Hesap bakiyesi sıfırdan büyük olmalı'}), 400
         
         analysis = leverage_analyzer.analyze_leverage_positions(positions, total_balance)
         
@@ -205,8 +262,14 @@ def analyze_leverage():
                 'total': current_user.total_analyses
             }
         })
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except RuntimeError as e:
+        if isinstance(e, BybitError):
+            return jsonify({'success': False, 'error': str(e)}), 502
+        return server_error()
+    except Exception:
+        return server_error()
 
 
 @app.route('/api/position-size', methods=['POST'])
@@ -228,7 +291,7 @@ def calculate_position_size():
         leverage = int(data.get('leverage', 1))
         stop_loss_percentage = data.get('stop_loss_percentage', None)
         
-        if not symbol or account_balance <= 0:
+        if not SYMBOL.match(symbol) or not account_balance > 0:
             return jsonify({'success': False, 'error': 'Geçersiz parametreler'}), 400
         
         result = position_sizer.calculate_optimal_position_size(
@@ -252,8 +315,14 @@ def calculate_position_size():
                 'total': current_user.total_analyses
             }
         })
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except RuntimeError as e:
+        if isinstance(e, BybitError):
+            return jsonify({'success': False, 'error': str(e)}), 502
+        return server_error()
+    except Exception:
+        return server_error()
 
 
 @app.route('/api/stop-loss', methods=['POST'])
@@ -273,8 +342,14 @@ def recommend_stop_loss():
             'success': True,
             'data': recommendation
         })
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except RuntimeError as e:
+        if isinstance(e, BybitError):
+            return jsonify({'success': False, 'error': str(e)}), 502
+        return server_error()
+    except Exception:
+        return server_error()
 
 
 @app.route('/api/risk-reward', methods=['POST'])
@@ -301,8 +376,14 @@ def calculate_risk_reward():
             'success': True,
             'data': result
         })
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except RuntimeError as e:
+        if isinstance(e, BybitError):
+            return jsonify({'success': False, 'error': str(e)}), 502
+        return server_error()
+    except Exception:
+        return server_error()
 
 
 @app.route('/api/portfolio-allocation', methods=['POST'])
@@ -325,14 +406,21 @@ def suggest_portfolio_allocation():
             'success': True,
             'data': result
         })
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except RuntimeError as e:
+        if isinstance(e, BybitError):
+            return jsonify({'success': False, 'error': str(e)}), 502
+        return server_error()
+    except Exception:
+        return server_error()
 
 
 # Bybit API Entegrasyonu Route'ları
 @app.route('/api/connect-bybit', methods=['POST'])
+@login_required
 def connect_bybit():
-    """Bybit API key'lerini bağla (session'da sakla)"""
+    """Bybit API key'lerini bağla (oturum çerezinde şifreli)"""
     try:
         data = request.get_json()
         api_key = data.get('api_key', '').strip()
@@ -356,19 +444,22 @@ def connect_bybit():
                 'suggestion': test_result.get('suggestion', '')
             }), 400
         
-        # Session'da sakla (güvenli - sadece bu oturum için)
-        session['bybit_api_key'] = api_key
-        session['bybit_api_secret'] = api_secret
+        # Flask çerezi imzalıdır ama okunabilir; bu yüzden ayrıca şifrelenir.
+        session['bybit_api_key'] = secret_box.seal(api_key)
+        session['bybit_api_secret'] = secret_box.seal(api_secret)
         
         return jsonify({
             'success': True,
             'message': 'Bybit API bağlantısı başarılı!'
         })
-    except Exception as e:
-        return jsonify({
-            'success': False,
-            'error': str(e)
-        }), 500
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except RuntimeError as e:
+        if isinstance(e, BybitError):
+            return jsonify({'success': False, 'error': str(e)}), 502
+        return server_error()
+    except Exception:
+        return server_error()
 
 
 @app.route('/api/disconnect-bybit', methods=['POST'])
@@ -384,11 +475,11 @@ def disconnect_bybit():
 
 
 @app.route('/api/sync-positions', methods=['GET'])
+@login_required
 def sync_positions():
     """Bybit'ten otomatik pozisyonları çek"""
     try:
-        api_key = session.get('bybit_api_key')
-        api_secret = session.get('bybit_api_secret')
+        api_key, api_secret = bybit_keys()
         
         if not api_key or not api_secret:
             return jsonify({
@@ -406,7 +497,7 @@ def sync_positions():
         
         # Wallet balance
         balances = private_api.get_wallet_balance()
-        total_usdt = balances.get('USDT', {}).get('available', 0)
+        total_usdt = balances.get('USDT', {}).get('total', 0)
         
         return jsonify({
             'success': True,
@@ -420,17 +511,20 @@ def sync_positions():
                 'total_balance_usdt': total_usdt
             }
         })
-    except Exception as e:
-        return jsonify({
-            'success': False,
-            'error': str(e)
-        }), 500
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except RuntimeError as e:
+        if isinstance(e, BybitError):
+            return jsonify({'success': False, 'error': str(e)}), 502
+        return server_error()
+    except Exception:
+        return server_error()
 
 
 @app.route('/api/bybit-status', methods=['GET'])
 def bybit_status():
     """Bybit bağlantı durumunu kontrol et"""
-    api_key = session.get('bybit_api_key')
+    api_key, _ = bybit_keys()
     
     return jsonify({
         'connected': bool(api_key),

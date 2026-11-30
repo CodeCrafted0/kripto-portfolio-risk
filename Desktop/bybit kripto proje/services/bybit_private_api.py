@@ -10,86 +10,68 @@ from typing import List, Dict, Optional
 from urllib.parse import urlencode
 
 
+class BybitError(RuntimeError):
+    """Kullanıcıya gösterilebilecek Bybit hatası."""
+
+
+# Kaynak: https://bybit-exchange.github.io/docs/v5/error
+ERRORS = {
+    10003: 'Geçersiz API anahtarı.',
+    10004: 'İmza reddedildi. API Secret değerini kontrol edin.',
+    10005: 'API anahtarının izni yetersiz. Salt-okunur (Read) izin yeterlidir.',
+    10006: 'Çok fazla istek gönderildi. Biraz sonra tekrar deneyin.',
+    10010: 'IP adresi bu API anahtarının izin listesinde değil.',
+    33004: 'API anahtarının süresi dolmuş.',
+}
+
+
+def _number(value) -> Optional[float]:
+    """Bybit bilinmeyen alanları boş metin döndürür; sıfır sayılmaz."""
+    return float(value) if value not in (None, '') else None
+
+
 class BybitPrivateAPI:
     """Bybit Private API ile kullanıcı pozisyonlarını çeker"""
     
     BASE_URL = "https://api.bybit.com"
     
-    def __init__(self, api_key: str = None, api_secret: str = None):
+    def __init__(self, api_key: str, api_secret: str):
         self.api_key = api_key
         self.api_secret = api_secret
         self.session = requests.Session()
     
-    def _generate_signature(self, params: Dict) -> tuple:
-        """API signature oluştur - Bybit API v5 için"""
-        if not self.api_secret:
-            return "", "", ""
-        
-        # Timestamp ve recvWindow ekle
-        timestamp = str(int(time.time() * 1000))
-        recv_window = "5000"
-        
-        # Parametrelere ekle (kopyasını al, orijinalini değiştirme)
-        sig_params = params.copy()
-        sig_params['api_key'] = self.api_key
-        sig_params['timestamp'] = timestamp
-        sig_params['recvWindow'] = recv_window
-        
-        # Sıralı string oluştur (Bybit API v5 format)
-        param_str = urlencode(sorted(sig_params.items()))
-        
-        # HMAC SHA256 signature
+    def _make_request(self, endpoint: str, params: Dict = None, return_full_response: bool = False) -> Dict:
+        """
+        Bybit API v5 özel isteği. İmzalanan metin: zaman + anahtar + recv_window + sorgu.
+        Kaynak: https://bybit-exchange.github.io/docs/v5/guide
+        """
+        query = urlencode(params or {})
+        timestamp, recv_window = str(int(time.time() * 1000)), '5000'
         signature = hmac.new(
-            bytes(self.api_secret, 'utf-8'),
-            bytes(param_str, 'utf-8'),
-            hashlib.sha256
+            self.api_secret.encode('utf-8'),
+            f'{timestamp}{self.api_key}{recv_window}{query}'.encode('utf-8'),
+            hashlib.sha256,
         ).hexdigest()
-        
-        return signature, timestamp, recv_window
-    
-    def _make_request(self, endpoint: str, params: Dict = None, return_full_response: bool = False) -> Optional[Dict]:
-        """Private API isteği yap - Bybit API v5"""
-        if not self.api_key or not self.api_secret:
-            return None
-        
-        if params is None:
-            params = {}
-        
-        # Signature oluştur ve parametrelere ekle
-        signature, timestamp, recv_window = self._generate_signature(params.copy())
-        
-        # Final parametreler
-        final_params = {
-            'api_key': self.api_key,
-            'timestamp': timestamp,
-            'recvWindow': recv_window,
-            'sign': signature,
-            **params
+        headers = {
+            'X-BAPI-API-KEY': self.api_key,
+            'X-BAPI-TIMESTAMP': timestamp,
+            'X-BAPI-RECV-WINDOW': recv_window,
+            'X-BAPI-SIGN': signature,
         }
-        
+
         try:
-            url = f"{self.BASE_URL}{endpoint}"
-            response = self.session.get(url, params=final_params, timeout=10)
+            response = self.session.get(f'{self.BASE_URL}{endpoint}?{query}', headers=headers, timeout=10)
             response.raise_for_status()
             data = response.json()
-            
-            if return_full_response:
-                return data
-            
-            if data.get('retCode') == 0:
-                return data.get('result', {})
-            else:
-                error_msg = data.get('retMsg', 'Bilinmeyen hata')
-                error_code = data.get('retCode', 'N/A')
-                print(f"Bybit API Hatası [{error_code}]: {error_msg}")
-                return {'error': error_msg, 'code': error_code}
-        except requests.exceptions.RequestException as e:
-            print(f"API isteği hatası: {e}")
-            return {'error': f'Bağlantı hatası: {str(e)}'}
-        except Exception as e:
-            print(f"Beklenmeyen hata: {e}")
-            return {'error': f'Beklenmeyen hata: {str(e)}'}
-    
+        except (requests.exceptions.RequestException, ValueError):
+            raise BybitError('Bybit bağlantısı kurulamadı. Lütfen tekrar deneyin.') from None
+
+        if return_full_response:
+            return data
+        if data.get('retCode') != 0:
+            raise BybitError(ERRORS.get(data.get('retCode'), f"Bybit hatası [{data.get('retCode')}]"))
+        return data.get('result', {})
+
     def get_wallet_balance(self, coin: str = None) -> Dict:
         """
         Cüzdan bakiyesini çek
@@ -111,17 +93,17 @@ class BybitPrivateAPI:
             coins = account.get('coin', [])
             for coin_data in coins:
                 coin_symbol = coin_data.get('coin', '')
-                available = float(coin_data.get('availableToWithdraw', 0))
-                total = float(coin_data.get('walletBalance', 0))
+                available = _number(coin_data.get('availableToWithdraw'))
+                total = _number(coin_data.get('walletBalance')) or 0.0
                 
                 if coin and coin_symbol != coin:
                     continue
                 
-                if available > 0 or total > 0:
+                if total > 0:
                     balances[coin_symbol] = {
                         'available': available,
                         'total': total,
-                        'locked': total - available
+                        'locked': None if available is None else total - available
                     }
         
         return balances
@@ -149,16 +131,16 @@ class BybitPrivateAPI:
         position_list = result.get('list', [])
         
         for pos in position_list:
-            size = float(pos.get('size', 0))
+            size = (_number(pos.get('size')) or 0)
             
             # Sadece açık pozisyonları al (size > 0)
             if size > 0:
                 symbol_name = pos.get('symbol', '')
                 side = pos.get('side', '')  # 'Buy' veya 'Sell'
-                leverage = float(pos.get('leverage', 1))
-                entry_price = float(pos.get('avgPrice', 0))
-                mark_price = float(pos.get('markPrice', 0))
-                unrealized_pnl = float(pos.get('unrealisedPnl', 0))
+                leverage = (_number(pos.get('leverage')) or 1)
+                entry_price = (_number(pos.get('avgPrice')) or 0)
+                mark_price = (_number(pos.get('markPrice')) or 0)
+                unrealized_pnl = (_number(pos.get('unrealisedPnl')) or 0)
                 
                 # Pozisyon boyutu (USD)
                 position_value = size * mark_price
@@ -200,66 +182,18 @@ class BybitPrivateAPI:
         return positions
     
     def test_connection(self) -> Dict:
-        """API bağlantısını test et - detaylı hata mesajları ile"""
+        """API bağlantısını test et"""
         try:
-            params = {'accountType': 'UNIFIED'}
-            result = self._make_request('/v5/account/wallet-balance', params, return_full_response=True)
-            
-            if result is None:
-                return {
-                    'success': False,
-                    'message': 'API yanıtı alınamadı. API key ve secret\'ı kontrol edin.',
-                    'error_code': 'NO_RESPONSE'
-                }
-            
-            ret_code = result.get('retCode', -1)
-            ret_msg = result.get('retMsg', 'Bilinmeyen hata')
-            
-            if ret_code == 0:
-                return {
-                    'success': True,
-                    'message': '✅ API bağlantısı başarılı!',
-                    'account_type': 'UNIFIED'
-                }
-            elif ret_code == 10003:
-                return {
-                    'success': False,
-                    'message': '❌ Geçersiz API Key. API Key\'inizi kontrol edin.',
-                    'error_code': ret_code,
-                    'suggestion': 'Bybit API Management sayfasında API Key\'inizin aktif olduğunu kontrol edin.'
-                }
-            elif ret_code == 10004:
-                return {
-                    'success': False,
-                    'message': '❌ Yanlış signature. API Secret\'ınızı kontrol edin.',
-                    'error_code': ret_code,
-                    'suggestion': 'API Secret\'ınızın doğru kopyalandığından emin olun (boşluk vs. olmamalı).'
-                }
-            elif ret_code == 10006:
-                return {
-                    'success': False,
-                    'message': '❌ IP adresi kısıtlaması! IP adresiniz whitelist\'te değil.',
-                    'error_code': ret_code,
-                    'suggestion': 'Bybit API Management\'ta IP kısıtlaması varsa, kendi IP\'nizi ekleyin veya kısıtlamayı kaldırın.'
-                }
-            elif ret_code == 33004:
-                return {
-                    'success': False,
-                    'message': '❌ API Key izinleri yetersiz. "Read" izni gerekli.',
-                    'error_code': ret_code,
-                    'suggestion': 'Bybit\'te API Key izinlerinizi kontrol edin: Unified Trading > Contract > Positions, SPOT > Trade, Assets > Wallet > Account Transfer'
-                }
-            else:
-                return {
-                    'success': False,
-                    'message': f'❌ API Hatası [{ret_code}]: {ret_msg}',
-                    'error_code': ret_code,
-                    'error_message': ret_msg
-                }
-        except Exception as e:
-            return {
-                'success': False,
-                'message': f'❌ Bağlantı hatası: {str(e)}',
-                'error_code': 'EXCEPTION'
-            }
+            result = self._make_request(
+                '/v5/account/wallet-balance', {'accountType': 'UNIFIED'}, return_full_response=True)
+        except BybitError as e:
+            return {'success': False, 'message': str(e), 'error_code': 'BAGLANTI'}
 
+        code = result.get('retCode')
+        if code == 0:
+            return {'success': True, 'message': 'API bağlantısı başarılı!', 'account_type': 'UNIFIED'}
+        return {
+            'success': False,
+            'message': ERRORS.get(code, f'Bybit hatası [{code}]'),
+            'error_code': str(code),
+        }

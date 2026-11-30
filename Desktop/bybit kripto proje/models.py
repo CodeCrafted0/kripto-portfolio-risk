@@ -50,26 +50,21 @@ class User(UserMixin, db.Model):
     def __repr__(self):
         return f'<User {self.email}>'
     
+    DAILY_LIMITS = {SubscriptionPlan.FREE: 5, SubscriptionPlan.STARTER: 50}
+    FEATURES = ('portfolio_analysis', 'leverage_analysis', 'position_sizing')
+
     def can_use_feature(self, feature_name: str) -> bool:
-        """Kullanıcının bir özelliği kullanıp kullanamayacağını kontrol et"""
+        """Planın günlük analiz hakkı (üç analiz türünün toplamı) kaldı mı?"""
         if self.subscription_plan == SubscriptionPlan.PRO:
             return True
-        elif self.subscription_plan == SubscriptionPlan.STARTER:
-            # Starter plan özellikleri
-            allowed_features = ['portfolio_analysis', 'leverage_analysis', 'position_sizing']
-            return feature_name in allowed_features
-        else:  # FREE
-            # Free plan limitleri - profesyonel limitler
-            if feature_name == 'portfolio_analysis':
-                return self.daily_analyses < 5  # Günde 5 analiz
-            elif feature_name == 'leverage_analysis':
-                return self.daily_analyses < 5  # Günde 5 analiz
-            elif feature_name == 'position_sizing':
-                return self.daily_analyses < 5  # Günde 5 analiz
+        if feature_name not in self.FEATURES:
             return False
-    
+        # Dünün sayacı bugünün hakkından düşülmez.
+        used = self.daily_analyses if self.last_analysis_date == datetime.utcnow().date() else 0
+        return (used or 0) < self.DAILY_LIMITS.get(self.subscription_plan, 5)
+
     def reset_daily_usage(self):
-        """Günlük kullanımı sıfırla (her gün çalıştırılmalı)"""
+        """Günlük kullanımı sıfırla (gün değiştiyse)"""
         today = datetime.utcnow().date()
         if self.last_analysis_date != today:
             self.daily_analyses = 0

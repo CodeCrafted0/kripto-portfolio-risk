@@ -32,19 +32,16 @@ class PositionSizer:
         risk_params = {
             'conservative': {
                 'risk_per_trade': 0.5,  # Hesabın %0.5'i
-                'max_portfolio_risk': 2.0,  # Toplam portföy riski %2
                 'default_stop_loss': 3.0,  # %3 stop-loss
                 'max_leverage': 2
             },
             'moderate': {
                 'risk_per_trade': 1.0,  # Hesabın %1'i
-                'max_portfolio_risk': 5.0,
                 'default_stop_loss': 5.0,
                 'max_leverage': 3
             },
             'aggressive': {
                 'risk_per_trade': 2.0,  # Hesabın %2'si
-                'max_portfolio_risk': 10.0,
                 'default_stop_loss': 7.0,
                 'max_leverage': 5
             }
@@ -52,48 +49,36 @@ class PositionSizer:
         
         params = risk_params.get(risk_tolerance, risk_params['moderate'])
         
+        if leverage < 1:
+            return {'error': 'Kaldıraç en az 1 olmalı.'}
+
         # Leverage kontrolü
         if leverage > params['max_leverage']:
             return {
                 'error': f'Risk toleransınıza göre maksimum kaldıraç {params["max_leverage"]}x olmalı. {leverage}x çok yüksek!',
                 'recommended_leverage': params['max_leverage']
             }
-        
+
         # Stop-loss belirle
         if stop_loss_percentage is None:
             stop_loss_percentage = params['default_stop_loss']
-        
-        # Volatiliteye göre stop-loss ayarla
-        volatility = self.risk_analyzer._estimate_volatility(symbol) or 85
-        if volatility > 100:
-            stop_loss_percentage = max(stop_loss_percentage, 7.0)  # Yüksek volatilitede daha geniş stop
-        
-        # Risk tutarı
+            # Kullanıcı stop vermediyse ve volatilite yüksekse daha geniş stop
+            volatility = self.risk_analyzer._estimate_volatility(symbol)
+            if volatility is not None and volatility > 100:
+                stop_loss_percentage = max(stop_loss_percentage, 7.0)
+
+        stop_loss_percentage = float(stop_loss_percentage)
+        if not 0 < stop_loss_percentage < 100:
+            return {'error': 'Stop-loss yüzdesi 0 ile 100 arasında olmalı.'}
+
+        # Pozisyon = risk tutarı / stop mesafesi. Kaldıraç bunu DEĞİŞTİRMEZ: stopta
+        # kaybedilen para pozisyon × stop'tur; kaldıraç yalnızca yatırılan teminatı küçültür.
         risk_amount = account_balance * (params['risk_per_trade'] / 100)
-        
-        # Pozisyon boyutu hesapla
-        # Risk = (Pozisyon / Leverage) * (StopLoss / 100)
-        # Pozisyon = (Risk * Leverage * 100) / StopLoss
-        position_size = (risk_amount * leverage * 100) / stop_loss_percentage
-        
-        # Margin ihtiyacı
-        margin_required = position_size / leverage if leverage > 0 else position_size
-        
-        # Güvenlik limitleri
-        max_position_per_coin = account_balance * 0.15  # Bir coin'e maksimum %15
-        max_margin_usage = account_balance * 0.30  # Toplam margin kullanımı %30
-        
-        # Limitleri kontrol et
-        if position_size > max_position_per_coin:
-            position_size = max_position_per_coin
-            margin_required = position_size / leverage if leverage > 0 else position_size
-            risk_amount = (position_size / leverage) * (stop_loss_percentage / 100)
-        
-        if margin_required > max_margin_usage:
-            margin_required = max_margin_usage
-            position_size = margin_required * leverage
-            risk_amount = margin_required * (stop_loss_percentage / 100)
-        
+        position_size = min(risk_amount * 100 / stop_loss_percentage, account_balance * 0.15)
+        risk_amount = position_size * stop_loss_percentage / 100
+        risk_percentage = round(risk_amount / account_balance * 100, 2)
+        margin_required = position_size / leverage
+
         # Güncel fiyat al
         current_price = self.bybit_service.get_price(symbol)
         coin_amount = position_size / current_price if current_price and current_price > 0 else None
@@ -112,7 +97,7 @@ class PositionSizer:
             f"   • Pozisyon boyutu: ${position_size:,.2f}\n"
             f"   • Margin ihtiyacı: ${margin_required:,.2f}\n"
             f"   • Coin miktarı: {coin_amount_str}\n"
-            f"   • Maksimum risk: ${risk_amount:,.2f} (%{params['risk_per_trade']})\n"
+            f"   • Maksimum risk: ${risk_amount:,.2f} (hesabın %{risk_percentage}'i)\n"
             f"   • Stop-loss: %{stop_loss_percentage} ({stop_loss_price_str})\n"
             f"{leverage_warning}"
         )
@@ -123,7 +108,7 @@ class PositionSizer:
             'margin_required': round(margin_required, 2),
             'coin_amount': round(coin_amount, 6) if coin_amount else None,
             'risk_amount': round(risk_amount, 2),
-            'risk_percentage': params['risk_per_trade'],
+            'risk_percentage': risk_percentage,
             'stop_loss_percentage': stop_loss_percentage,
             'stop_loss_price': round(current_price * (1 - stop_loss_percentage/100), 2) if current_price else None,
             'leverage': leverage,
@@ -163,13 +148,13 @@ class PositionSizer:
         
         # Değerlendirme
         if risk_reward_ratio >= 3:
-            evaluation = 'Mükemmel - İşlem açılabilir'
+            evaluation = 'Yüksek oran (3 ve üzeri)'
         elif risk_reward_ratio >= 2:
-            evaluation = 'İyi - Düşünülebilir'
+            evaluation = 'İyi oran (2–3)'
         elif risk_reward_ratio >= 1.5:
-            evaluation = 'Orta - Dikkatli olun'
+            evaluation = 'Orta oran (1,5–2)'
         else:
-            evaluation = 'Kötü - İşlem açmayın (Risk/Reward düşük)'
+            evaluation = 'Düşük oran (1,5 altı)'
         
         return {
             'risk_reward_ratio': round(risk_reward_ratio, 2),
@@ -211,6 +196,7 @@ class PositionSizer:
         params = risk_params.get(risk_tolerance, risk_params['moderate'])
         
         # Pozisyon sayısı kontrolü
+        number_of_positions = max(1, number_of_positions)
         if number_of_positions > params['max_positions']:
             number_of_positions = params['max_positions']
         

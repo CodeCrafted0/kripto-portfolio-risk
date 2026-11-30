@@ -2,6 +2,7 @@
 Bybit API servisi - Kripto fiyat verilerini çeker
 """
 
+import numpy as np
 import requests
 import time
 from typing import List, Dict, Optional
@@ -15,7 +16,6 @@ class BybitService:
     def __init__(self):
         self.session = requests.Session()
         self.cache = {}
-        self.cache_time = 60  # 60 saniye cache
     
     def get_price(self, symbol: str) -> Optional[float]:
         """Tek bir coin için fiyat al"""
@@ -110,45 +110,33 @@ class BybitService:
             return {}
     
     def get_historical_volatility(self, symbol: str, days: int = 30) -> Optional[float]:
-        """Tarihsel volatilite hesapla"""
+        """Günlük getirilerin standart sapmasından yıllık volatilite (%). Veri yoksa None."""
+        if not symbol.endswith('USDT'):
+            symbol = f"{symbol}USDT"
+
+        cached = self.cache.get(symbol)
+        if cached and time.time() - cached[0] < 3600:
+            return cached[1]
+
         try:
-            if not symbol.endswith('USDT'):
-                symbol = f"{symbol}USDT"
-            
-            # Kline (candlestick) verilerini al
-            url = f"{self.BASE_URL}/v5/market/kline"
-            params = {
-                'category': 'spot',
-                'symbol': symbol,
-                'interval': 'D',  # Günlük
-                'limit': days
-            }
-            
-            response = self.session.get(url, params=params, timeout=10)
+            response = self.session.get(
+                f"{self.BASE_URL}/v5/market/kline",
+                params={'category': 'spot', 'symbol': symbol, 'interval': 'D', 'limit': days + 1},
+                timeout=10,
+            )
             response.raise_for_status()
             data = response.json()
-            
-            if data.get('retCode') == 0:
-                klines = data.get('result', {}).get('list', [])
-                if len(klines) < 2:
-                    return None
-                
-                # Fiyat değişimlerini hesapla
-                returns = []
-                for i in range(1, len(klines)):
-                    prev_close = float(klines[i-1][4])  # Kapanış fiyatı
-                    curr_close = float(klines[i][4])
-                    if prev_close > 0:
-                        returns.append((curr_close - prev_close) / prev_close)
-                
-                if returns:
-                    import numpy as np
-                    # Volatilite = standart sapma
-                    volatility = np.std(returns) * np.sqrt(365) * 100  # Yıllık yüzde
-                    return volatility
-            
-            return None
+            if data.get('retCode') != 0:
+                return None
+            # Bybit mumları yeniden eskiye sıralar; getiri için eskiden yeniye çevrilir.
+            closes = np.array([float(k[4]) for k in data['result']['list']][::-1])
+            if len(closes) < 3 or (closes <= 0).any():
+                return None
+            returns = np.diff(closes) / closes[:-1]
+            volatility = float(np.std(returns, ddof=1) * np.sqrt(365) * 100)
         except Exception as e:
             print(f"Hata volatilite hesaplanırken: {e}")
             return None
 
+        self.cache[symbol] = (time.time(), volatility)
+        return volatility

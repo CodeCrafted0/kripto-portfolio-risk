@@ -44,6 +44,9 @@ class LeverageAnalyzer:
                 'positions_analysis': []
             }
         
+        for pos in positions:
+            self._validate(pos)
+
         # GERÇEK ZAMANLI: Tüm coinlerin güncel fiyatlarını API'den çek
         symbols = [pos.get('symbol', '').upper() for pos in positions]
         current_prices = self.bybit_service.get_prices(symbols)
@@ -88,8 +91,7 @@ class LeverageAnalyzer:
             total_pnl += pos_analysis.get('pnl_amount', 0)
             
             # Toplam exposure
-            exposure = size if leverage > 0 else size
-            total_exposure += exposure
+            total_exposure += size
             total_margin_used += margin
             
             # Maksimum kaldıraç
@@ -101,7 +103,7 @@ class LeverageAnalyzer:
                     'type': 'HIGH_LEVERAGE',
                     'severity': 'CRITICAL',
                     'symbol': symbol,
-                    'message': f'⚠️ {symbol} pozisyonunda {leverage}x kaldıraç KULLANILMIŞ! Bu çok riskli. Maksimum %{100/leverage} fiyat hareketiyle tüm margin kaybedilebilir.',
+                    'message': f'⚠️ {symbol} pozisyonunda {leverage}x kaldıraç KULLANILMIŞ! Bu çok riskli. Maksimum %{100/leverage:.1f} ters fiyat hareketiyle tüm margin kaybedilebilir.',
                     'leverage': leverage,
                     'recommendation': f'Kaldıracı en fazla 3-5x\'e düşürün veya pozisyonu azaltın.'
                 })
@@ -115,17 +117,22 @@ class LeverageAnalyzer:
                 })
             
             # Liquidation risk
-            liquidation_risk = self._calculate_liquidation_risk(pos, total_balance)
-            if liquidation_risk['risk_percentage'] > 20:
+            distance = pos_analysis['distance_to_liquidation']
+            if distance is not None and distance < 20:
+                message = (
+                    f'🚨 {symbol}: yaklaşık tasfiye (liquidation) fiyatı geçilmiş görünüyor!'
+                    if distance <= 0 else
+                    f'🚨 {symbol}: yaklaşık tasfiye fiyatına %{distance:.2f} kaldı.'
+                )
                 warnings.append({
                     'type': 'LIQUIDATION_RISK',
-                    'severity': 'CRITICAL',
+                    'severity': 'CRITICAL' if distance < 10 else 'WARNING',
                     'symbol': symbol,
-                    'message': f'🚨 {symbol} pozisyonu için liquidation riski %{liquidation_risk["risk_percentage"]:.1f}. Sadece %{liquidation_risk["price_drop_to_liquidate"]:.2f} fiyat değişimiyle tüm pozisyon kaybedilebilir!',
-                    'price_drop_to_liquidate': liquidation_risk['price_drop_to_liquidate'],
-                    'recommendation': 'Stop-loss koyun veya pozisyonu kapatın.'
+                    'message': message,
+                    'price_drop_to_liquidate': distance,
+                    'recommendation': 'Stop-loss koymayı veya pozisyonu küçültmeyi değerlendirin.'
                 })
-        
+
         # Toplam margin kullanımı
         margin_usage_percentage = (total_margin_used / total_balance * 100) if total_balance > 0 else 0
         
@@ -150,7 +157,7 @@ class LeverageAnalyzer:
             recommendations.append({
                 'type': 'REDUCE_LEVERAGE',
                 'priority': 'HIGH',
-                'message': f'Maksimum kaldıraç {max_leverage}x. Profesyonel yatırımcılar genelde 2-3x kullanır. Kaldıracı düşürün.'
+                'message': f'Maksimum kaldıraç {max_leverage}x. Kaldıracı düşürmeyi değerlendirin.'
             })
         
         # Toplam risk skoru
@@ -175,6 +182,15 @@ class LeverageAnalyzer:
             'last_updated': datetime.now().strftime('%Y-%m-%d %H:%M:%S')  # Son güncelleme zamanı
         }
     
+    @staticmethod
+    def _validate(pos: Dict) -> None:
+        for field in ('size', 'leverage', 'entry_price'):
+            value = pos.get(field)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < float('inf'):
+                raise ValueError(f'Geçersiz pozisyon: {field} sıfırdan büyük bir sayı olmalı.')
+        if pos['leverage'] < 1 or pos.get('side', 'Buy') not in ('Buy', 'Sell'):
+            raise ValueError('Geçersiz pozisyon: kaldıraç en az 1, yön Buy veya Sell olmalı.')
+
     def _analyze_single_position(self, position: Dict, total_balance: float) -> Dict:
         """Tek bir pozisyon için detaylı analiz"""
         symbol = position.get('symbol', '').upper()
@@ -221,7 +237,7 @@ class LeverageAnalyzer:
             'pnl_percentage': round(pnl_percentage, 2),
             'pnl_amount': round(pnl_amount, 2),
             'liquidation_price': round(liquidation_price, 2) if liquidation_price else None,
-            'distance_to_liquidation': round(distance_to_liquidation, 2) if distance_to_liquidation else None,
+            'distance_to_liquidation': round(distance_to_liquidation, 2) if distance_to_liquidation is not None else None,
             'risk_score': round(risk_score, 2)
         }
     
@@ -230,13 +246,12 @@ class LeverageAnalyzer:
         leverage = position.get('leverage', 1)
         entry_price = position.get('entry_price', 0)
         side = position.get('side', 'Buy')
-        margin_percentage = 100 / leverage  # %10 margin = 10x leverage
-        
-        if entry_price == 0 or leverage == 0:
+        if entry_price <= 0 or leverage <= 0:
             return None
+        margin_percentage = 100 / leverage  # 10x kaldıraç = %10 teminat
         
         # Basitleştirilmiş hesaplama (gerçekte maintenance margin vb. faktörler var)
-        # Liquidation genelde %90-95 margin kaybedildiğinde olur
+        # Varsayım: teminatın %90'ı kaybedilince tasfiye. Borsanın kendi fiyatı esastır.
         liquidation_threshold = 0.90  # %90 margin kaybedilince
         
         if side == 'Buy':
@@ -249,38 +264,6 @@ class LeverageAnalyzer:
             liquidation_price = entry_price * (1 + price_rise)
         
         return liquidation_price
-    
-    def _calculate_liquidation_risk(self, position: Dict, total_balance: float) -> Dict:
-        """Liquidation riskini hesapla"""
-        current_price = position.get('current_price', position.get('entry_price', 0))
-        liquidation_price = self._calculate_liquidation_price(position)
-        side = position.get('side', 'Buy')
-        
-        if not liquidation_price or current_price == 0:
-            return {
-                'risk_percentage': 0,
-                'price_drop_to_liquidate': 0
-            }
-        
-        if side == 'Buy':
-            price_drop_needed = ((current_price - liquidation_price) / current_price) * 100
-        else:
-            price_drop_needed = ((liquidation_price - current_price) / current_price) * 100
-        
-        # Risk yüzdesi: %10'dan az fiyat hareketiyle liquidation = yüksek risk
-        if price_drop_needed < 5:
-            risk_percentage = 90
-        elif price_drop_needed < 10:
-            risk_percentage = 70
-        elif price_drop_needed < 20:
-            risk_percentage = 50
-        else:
-            risk_percentage = 30
-        
-        return {
-            'risk_percentage': risk_percentage,
-            'price_drop_to_liquidate': abs(price_drop_needed)
-        }
     
     def _calculate_total_leverage_risk(
         self, 
@@ -311,61 +294,11 @@ class LeverageAnalyzer:
         
         return total_risk
     
-    def recommend_position_size(
-        self, 
-        symbol: str, 
-        account_balance: float, 
-        risk_per_trade: float = 1.0,
-        leverage: int = 1,
-        stop_loss_percentage: float = 5.0
-    ) -> Dict:
-        """
-        Optimal pozisyon boyutu önerisi
-        
-        risk_per_trade: İşlem başına risk (%1 = hesabın %1'i)
-        stop_loss_percentage: Stop-loss mesafesi (%5 = %5 zarar durdur)
-        """
-        # Risk tutarı
-        risk_amount = account_balance * (risk_per_trade / 100)
-        
-        # Stop-loss mesafesi ile pozisyon boyutu
-        # Risk tutarı = (Pozisyon boyutu / kaldıraç) * (stop_loss / 100)
-        # Pozisyon boyutu = (Risk tutarı * kaldıraç * 100) / stop_loss
-        
-        if stop_loss_percentage == 0:
-            stop_loss_percentage = 1.0
-        
-        position_size = (risk_amount * leverage * 100) / stop_loss_percentage
-        
-        # Kaldıraçlı margin ihtiyacı
-        margin_required = position_size / leverage if leverage > 0 else position_size
-        
-        # Güvenlik kontrolü: Margin hesabın %30'unu geçmemeli
-        max_safe_margin = account_balance * 0.30
-        if margin_required > max_safe_margin:
-            position_size = max_safe_margin * leverage
-            margin_required = max_safe_margin
-        
-        # Coin sayısı (fiyat gerekli)
-        current_price = self.bybit_service.get_price(symbol)
-        coin_amount = position_size / current_price if current_price and current_price > 0 else None
-        
-        return {
-            'symbol': symbol,
-            'recommended_position_size': round(position_size, 2),
-            'margin_required': round(margin_required, 2),
-            'coin_amount': round(coin_amount, 6) if coin_amount else None,
-            'risk_amount': round(risk_amount, 2),
-            'stop_loss_percentage': stop_loss_percentage,
-            'leverage': leverage,
-            'recommendation': f'{symbol} için önerilen pozisyon boyutu: ${position_size:,.2f} (${margin_required:,.2f} margin, {leverage}x kaldıraç). Maksimum ${risk_amount:,.2f} risk alınıyor.'
-        }
-    
     def recommend_stop_loss(self, position: Dict, max_loss_percentage: float = 2.0) -> Dict:
         """
         Stop-loss önerisi
         
-        max_loss_percentage: Maksimum zarar yüzdesi (hesabın %2'si)
+        max_loss_percentage: Pozisyon teminatının en fazla yüzde kaçı kaybedilsin
         """
         symbol = position.get('symbol', '').upper()
         entry_price = position.get('entry_price', 0)
@@ -373,7 +306,7 @@ class LeverageAnalyzer:
         side = position.get('side', 'Buy')
         margin = position.get('margin', 0)
         
-        if entry_price == 0 or margin == 0:
+        if entry_price <= 0 or margin <= 0 or leverage <= 0:
             return {
                 'stop_loss_price': None,
                 'stop_loss_percentage': None,

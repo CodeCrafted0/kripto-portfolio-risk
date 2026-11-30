@@ -26,22 +26,32 @@ class PortfolioManager:
         updated_portfolio = []
         total_value = 0
         
+        # Aynı coin birden fazla satırda yazıldıysa tek varlık sayılır.
+        merged = {}
         for item in portfolio:
-            symbol = item.get('symbol', '').upper()
-            amount = float(item.get('amount', 0))
-            current_price = prices.get(symbol, 0) or item.get('price', 0)
-            
-            value = amount * current_price
+            symbol = item['symbol'].upper()
+            amount = float(item.get('amount') or 0)
+            if not 0 < amount < float('inf'):
+                raise ValueError('Miktar sıfırdan büyük bir sayı olmalı.')
+            row = merged.setdefault(symbol, {'amount': 0.0, 'price': item.get('price')})
+            row['amount'] += amount
+
+        unpriced = []
+        for symbol, row in merged.items():
+            current_price = prices.get(symbol) or row['price']
+            if not current_price:
+                unpriced.append(symbol)  # Fiyatı bilinmeyen coin sıfır sayılmaz, dışarıda bırakılır.
+                continue
+            value = row['amount'] * float(current_price)
             total_value += value
-            
             updated_portfolio.append({
                 'symbol': symbol,
-                'amount': amount,
-                'price': current_price,
+                'amount': row['amount'],
+                'price': float(current_price),
                 'value': value,
                 'percentage': 0  # Sonra hesaplanacak
             })
-        
+
         # Yüzdeleri hesapla
         for item in updated_portfolio:
             if total_value > 0:
@@ -55,13 +65,13 @@ class PortfolioManager:
         for item in updated_portfolio:
             symbol = item['symbol']
             vol = self.risk_analyzer._estimate_volatility(symbol)
-            if vol:
-                coin_volatilities[symbol] = vol
+            coin_volatilities[symbol] = vol
         
         from datetime import datetime
         
         return {
             'portfolio': updated_portfolio,
+            'unpriced': unpriced,
             'total_value': round(total_value, 2),
             'risk_analysis': risk_analysis,
             'coin_count': len([p for p in updated_portfolio if p['value'] > 0]),
@@ -91,6 +101,10 @@ class PortfolioManager:
         else:
             target = self._get_target_allocation(risk_profile, current_portfolio)
         
+        target = list(target)
+        hedefte = {t['symbol'] for t in target}
+        target += [{'symbol': p['symbol'], 'percentage': 0} for p in current_portfolio if p['symbol'] not in hedefte]
+
         # Önerileri hesapla
         suggestions = []
         
@@ -131,50 +145,25 @@ class PortfolioManager:
         }
     
     def _get_target_allocation(
-        self, 
-        risk_profile: str, 
+        self,
+        risk_profile: str,
         current_portfolio: List[Dict]
     ) -> List[Dict]:
         """
-        Risk profiline göre hedef allocation
+        Profile göre örnek hedef dağılım; toplamı her zaman %100.
+
+        Yüzdeler proje kararıdır, yatırım tavsiyesi veya araştırma sonucu değildir.
         """
-        symbols = [item['symbol'] for item in current_portfolio]
-        
         if risk_profile == 'conservative':
-            # Konservatif: BTC ve ETH ağırlıklı
             return [
                 {'symbol': 'BTC', 'percentage': 60},
                 {'symbol': 'ETH', 'percentage': 30},
-                {'symbol': 'STABLE', 'percentage': 10}  # Stablecoin
+                {'symbol': 'USDT', 'percentage': 10}
             ]
-        elif risk_profile == 'aggressive':
-            # Agresif: Daha fazla altcoin
-            allocations = [
-                {'symbol': 'BTC', 'percentage': 30},
-                {'symbol': 'ETH', 'percentage': 25}
-            ]
-            
-            # Kalan %45'i diğer coinlere dağıt
-            other_coins = [s for s in symbols if s not in ['BTC', 'ETH']]
-            if other_coins:
-                per_coin = 45 / len(other_coins)
-                for coin in other_coins:
-                    allocations.append({'symbol': coin, 'percentage': min(per_coin, 15)})
-            
-            return allocations
-        else:  # balanced
-            # Dengeli: BTC, ETH, ve diğerleri dengeli
-            allocations = [
-                {'symbol': 'BTC', 'percentage': 40},
-                {'symbol': 'ETH', 'percentage': 30}
-            ]
-            
-            # Kalan %30'u diğer coinlere dağıt
-            other_coins = [s for s in symbols if s not in ['BTC', 'ETH']]
-            if other_coins:
-                per_coin = 30 / len(other_coins)
-                for coin in other_coins:
-                    allocations.append({'symbol': coin, 'percentage': min(per_coin, 15)})
-            
-            return allocations
 
+        btc, eth = (30, 25) if risk_profile == 'aggressive' else (40, 30)
+        others = [i['symbol'] for i in current_portfolio if i['symbol'] not in ('BTC', 'ETH')]
+        weights = {'BTC': btc, 'ETH': eth}
+        weights.update({s: min((100 - btc - eth) / len(others), 15) for s in others})
+        total = sum(weights.values())
+        return [{'symbol': s, 'percentage': w * 100 / total} for s, w in weights.items()]

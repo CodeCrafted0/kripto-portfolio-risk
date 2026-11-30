@@ -2,18 +2,28 @@
 Authentication ve Authorization Modülü
 """
 
-from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, current_app
+from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, session
 from flask_login import login_user, logout_user, login_required, current_user
 from flask_bcrypt import Bcrypt
 from models import db, User, SubscriptionPlan
 from services.email_service import EmailService
-from datetime import datetime, timedelta
+from datetime import datetime
+from urllib.parse import urlparse
 import re
 import threading
 
 auth_bp = Blueprint('auth', __name__)
 bcrypt = Bcrypt()
 _app = None  # Flask app instance'ını sakla
+
+
+def safe_next(target):
+    """Yalnızca bu sitedeki yola izin ver (dış siteye yönlendirme saldırısı)."""
+    if not target or not target.startswith('/') or target.startswith('//'):
+        return None
+    if '\\' in target or any(ord(c) < 32 for c in target) or urlparse(target).netloc:
+        return None
+    return target
 
 
 def init_auth(app):
@@ -66,7 +76,6 @@ def register():
             
             db.session.add(user)
             db.session.commit()
-            print(f"✅ User created successfully: {email}")
         except Exception as e:
             db.session.rollback()
             print(f"❌ Register database error: {str(e)}")
@@ -76,20 +85,12 @@ def register():
             return render_template('auth/register.html')
         
         # Email doğrulama kodu gönder (ASYNC - timeout önlemek için)
-        print(f"📧 Register: Email gönderme başlatılıyor (async) - {user.email}")
-        
+        user_id, user_email = user.id, user.email
+
         def send_email_async():
-            try:
-                with _app.app_context():
-                    email_sent = EmailService.send_verification_email(user)
-                    if email_sent:
-                        print(f"✅ Register (async): Email başarıyla gönderildi - {user.email}")
-                    else:
-                        print(f"❌ Register (async): Email gönderilemedi - {user.email}")
-            except Exception as e:
-                print(f"❌ Register (async): Email gönderme exception - {user.email}: {str(e)}")
-                import traceback
-                traceback.print_exc()
+            # Kullanıcı bu iş parçacığının kendi oturumunda yeniden okunur; yoksa kod kaydedilmez.
+            with _app.app_context():
+                EmailService.send_verification_email(db.session.get(User, user_id))
         
         # Thread başlat - email gönderimi arka planda yapılacak (timeout önlemek için)
         email_thread = threading.Thread(target=send_email_async)
@@ -98,7 +99,7 @@ def register():
         
         # Hemen response döndür (timeout önlemek için)
         flash('Kayıt başarılı! Email adresinize 6 haneli doğrulama kodu gönderiliyor. Lütfen email\'inizi kontrol edin.', 'success')
-        return redirect(url_for('auth.verify_email_code', email=user.email))
+        return redirect(url_for('auth.verify_email_code', email=user_email))
     
     return render_template('auth/register.html')
 
@@ -135,15 +136,7 @@ def login():
             if isinstance(password_hash, bytes):
                 password_hash = password_hash.decode('utf-8')
             
-            # Debug için daha fazla bilgi
-            print(f"🔐 Login attempt:")
-            print(f"   Email: {email}")
-            print(f"   User found: {user is not None}")
-            print(f"   Password hash exists: {bool(password_hash)}")
-            
             password_match = bcrypt.check_password_hash(password_hash, password)
-            print(f"   Password match: {password_match}")
-            print(f"   Email verified: {user.email_verified}")
             
             if password_match:
                 if not user.is_active:
@@ -161,10 +154,8 @@ def login():
                 flash('Giriş başarılı! Hoş geldiniz!', 'success')
                 
                 # Yönlendirme
-                next_page = request.args.get('next')
-                return redirect(next_page) if next_page else redirect(url_for('index'))
+                return redirect(safe_next(request.args.get('next')) or url_for('index'))
             else:
-                print(f"Password mismatch for email: {email}")
                 flash('Email veya şifre hatalı', 'error')
         except Exception as e:
             # Hata loglama (production'da logger kullanılmalı)
@@ -172,11 +163,6 @@ def login():
             import traceback
             traceback.print_exc()
             flash('Giriş hatası oluştu. Lütfen tekrar deneyin.', 'error')
-        except Exception as e:
-            print(f"❌ Login exception: {str(e)}")
-            import traceback
-            traceback.print_exc()
-            flash('Giriş sırasında bir hata oluştu. Lütfen tekrar deneyin.', 'error')
     
     return render_template('auth/login.html')
 
@@ -185,6 +171,8 @@ def login():
 @login_required
 def logout():
     """Çıkış yap"""
+    session.pop('bybit_api_key', None)
+    session.pop('bybit_api_secret', None)
     logout_user()
     flash('Çıkış yapıldı', 'info')
     return redirect(url_for('index'))
@@ -195,35 +183,6 @@ def logout():
 def profile():
     """Kullanıcı profili"""
     return render_template('auth/profile.html', user=current_user)
-
-
-@auth_bp.route('/verify-email/<token>')
-def verify_email(token):
-    """Email doğrulama"""
-    try:
-        if not token:
-            flash('Geçersiz doğrulama linki', 'error')
-            return redirect(url_for('auth.login'))
-        
-        user, error = EmailService.verify_token(token)
-        
-        if error:
-            flash(error, 'error')
-            return redirect(url_for('auth.login'))
-        
-        if user:
-            # Email doğrulandı, kullanıcıyı giriş yap
-            login_user(user, remember=True)
-            flash('Email adresiniz başarıyla doğrulandı! Artık giriş yapabilirsiniz.', 'success')
-            return redirect(url_for('index'))
-        
-        flash('Geçersiz doğrulama linki', 'error')
-        return redirect(url_for('auth.login'))
-        
-    except Exception as e:
-        print(f"Email verification error: {str(e)}")
-        flash('Email doğrulama sırasında bir hata oluştu. Lütfen tekrar deneyin.', 'error')
-        return redirect(url_for('auth.login'))
 
 
 @auth_bp.route('/email-verification-required')
@@ -270,31 +229,12 @@ def resend_verification():
         return redirect(url_for('auth.verify_email_code', email=email))
     
     user = User.query.filter_by(email=email).first()
-    
-    if not user:
-        flash('Bu email adresi ile kayıtlı kullanıcı bulunamadı', 'error')
-        return redirect(url_for('auth.verify_email_code', email=email))
-    
-    if user.email_verified:
-        flash('Email adresiniz zaten doğrulanmış. Giriş yapabilirsiniz.', 'success')
-        return redirect(url_for('auth.login'))
-    
-    # Email gönderimini yap (SENKRON - test için)
-    print(f"📧 Resend verification: Email gönderme başlatılıyor - {email}")
-    try:
-        email_sent = EmailService.send_verification_email(user)
-        if email_sent:
-            print(f"✅ Resend verification: Email başarıyla gönderildi - {email}")
-            flash('Doğrulama kodu gönderildi. Lütfen email adresinizi kontrol edin.', 'success')
-        else:
-            print(f"❌ Resend verification: Email gönderilemedi - {email}")
-            flash('Kod gönderilemedi. Lütfen email ayarlarını kontrol edin veya daha sonra tekrar deneyin.', 'error')
-    except Exception as e:
-        print(f"❌ Resend verification: Email gönderme exception - {email}: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        flash('Kod gönderilemedi. Lütfen daha sonra tekrar deneyin.', 'error')
-    
+
+    # Yanıt her durumda aynıdır; hangi adreslerin kayıtlı olduğu anlaşılmaz.
+    if user and not user.email_verified and not EmailService.sent_recently(user):
+        EmailService.send_verification_email(user)
+    flash('Hesap doğrulama bekliyorsa yeni kod gönderildi. Kod dakikada en fazla bir kez istenebilir.', 'info')
+
     return redirect(url_for('auth.verify_email_code', email=email))
 
 

@@ -7,7 +7,7 @@ from flask import Blueprint, request, redirect, url_for, flash, jsonify, current
 from flask_login import login_required, current_user
 import stripe
 import os
-from datetime import datetime, timedelta
+from datetime import datetime
 from models import db, User, SubscriptionPlan
 
 payment_bp = Blueprint('payment', __name__)
@@ -31,10 +31,8 @@ def pricing():
             'price': 0,
             'price_display': 'Ücretsiz',
             'features': [
-                '5 analiz/gün',
-                'Temel portföy analizi',
-                'Risk skoru hesaplama',
-                'Basit kaldıraç analizi'
+                'Günde 5 analiz',
+                'Tüm hesaplama araçları'
             ],
             'popular': False,
             'plan_id': 'free'
@@ -44,15 +42,10 @@ def pricing():
             'price': 9.99,
             'price_display': '$9.99/ay',
             'features': [
-                '50 analiz/gün',
-                'Gelişmiş portföy analizi',
-                'Kaldıraç analizi (tüm özellikler)',
-                'Pozisyon boyutu hesaplama',
-                'Risk/Reward analizi',
-                'Email desteği',
-                'Reklam yok'
+                'Günde 50 analiz',
+                'Tüm hesaplama araçları'
             ],
-            'popular': True,
+            'popular': False,
             'plan_id': 'starter'
         },
         {
@@ -61,12 +54,7 @@ def pricing():
             'price_display': '$29.99/ay',
             'features': [
                 'Sınırsız analiz',
-                'Tüm özellikler',
-                'API erişimi',
-                'Öncelikli destek',
-                'PDF/CSV export',
-                'Gelişmiş raporlama',
-                'Reklam yok'
+                'Tüm hesaplama araçları'
             ],
             'popular': False,
             'plan_id': 'pro'
@@ -85,11 +73,9 @@ def create_checkout_session():
         # Plan fiyatlarını belirle (Stripe Price ID'leri)
         price_map = {
             'starter': {
-                'price_id': os.getenv('STRIPE_PRICE_STARTER', 'price_starter'),  # Stripe'da oluşturulacak
                 'amount': 999  # $9.99 in cents
             },
             'pro': {
-                'price_id': os.getenv('STRIPE_PRICE_PRO', 'price_pro'),
                 'amount': 2999  # $29.99 in cents
             }
         }
@@ -144,10 +130,10 @@ def create_checkout_session():
         
     except Exception as e:
         print(f"Checkout session error: {str(e)}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Ödeme oturumu açılamadı'}), 500
 
 
-@payment_bp.route('/success')
+@payment_bp.route('/payment/success')
 @login_required
 def payment_success():
     """Ödeme başarılı sayfası"""
@@ -166,7 +152,7 @@ def payment_success():
     return redirect(url_for('auth.profile'))
 
 
-@payment_bp.route('/cancel')
+@payment_bp.route('/payment/cancel')
 @login_required
 def payment_cancel():
     """Ödeme iptal sayfası"""
@@ -180,7 +166,11 @@ def stripe_webhook():
     payload = request.get_data()
     sig_header = request.headers.get('Stripe-Signature')
     webhook_secret = os.getenv('STRIPE_WEBHOOK_SECRET', '')
-    
+
+    # Boş sırla imza herkes tarafından üretilebilir; sır yoksa bildirim kabul edilmez.
+    if not webhook_secret:
+        return jsonify({'error': 'Webhook yapılandırılmamış'}), 503
+
     try:
         event = stripe.Webhook.construct_event(
             payload, sig_header, webhook_secret
@@ -218,7 +208,7 @@ def handle_checkout_completed(session):
         user_id = session['metadata'].get('user_id')
         plan = session['metadata'].get('plan', 'starter')
         
-        user = User.query.get(int(user_id))
+        user = db.session.get(User, int(user_id))
         if not user:
             print(f"User not found: {user_id}")
             return
@@ -236,12 +226,14 @@ def handle_checkout_completed(session):
             
             user.stripe_subscription_id = subscription_id
             user.subscription_started = datetime.utcnow()
-            user.subscription_ends = datetime.fromtimestamp(subscription.current_period_end)
+            user.subscription_ends = datetime.utcfromtimestamp(subscription.current_period_end)
             
             db.session.commit()
-            print(f"Subscription activated for user {user.email}: {plan}")
-    except Exception as e:
-        print(f"Error handling checkout completed: {str(e)}")
+            print(f"Subscription activated for user {user.id}: {plan}")
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('Stripe işleyicisi: checkout completed')
+        raise
 
 
 def handle_subscription_updated(subscription):
@@ -253,14 +245,16 @@ def handle_subscription_updated(subscription):
         
         # Subscription durumunu kontrol et
         if subscription.status == 'active':
-            user.subscription_ends = datetime.fromtimestamp(subscription.current_period_end)
+            user.subscription_ends = datetime.utcfromtimestamp(subscription.current_period_end)
         elif subscription.status == 'past_due' or subscription.status == 'unpaid':
             # Abonelik sorunlu, kullanıcıyı bilgilendir
             pass
         
         db.session.commit()
-    except Exception as e:
-        print(f"Error handling subscription updated: {str(e)}")
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('Stripe işleyicisi: subscription updated')
+        raise
 
 
 def handle_subscription_deleted(subscription):
@@ -276,9 +270,11 @@ def handle_subscription_deleted(subscription):
         user.subscription_ends = None
         
         db.session.commit()
-        print(f"Subscription cancelled for user {user.email}")
-    except Exception as e:
-        print(f"Error handling subscription deleted: {str(e)}")
+        print(f"Subscription cancelled for user {user.id}")
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('Stripe işleyicisi: subscription deleted')
+        raise
 
 
 def handle_payment_succeeded(invoice):
@@ -290,10 +286,12 @@ def handle_payment_succeeded(invoice):
             if user:
                 # Abonelik süresini uzat
                 subscription = stripe.Subscription.retrieve(subscription_id)
-                user.subscription_ends = datetime.fromtimestamp(subscription.current_period_end)
+                user.subscription_ends = datetime.utcfromtimestamp(subscription.current_period_end)
                 db.session.commit()
-    except Exception as e:
-        print(f"Error handling payment succeeded: {str(e)}")
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('Stripe işleyicisi: payment succeeded')
+        raise
 
 
 def handle_payment_failed(invoice):
@@ -304,7 +302,9 @@ def handle_payment_failed(invoice):
             user = User.query.filter_by(stripe_subscription_id=subscription_id).first()
             if user:
                 # Kullanıcıyı bilgilendir (email gönderilebilir)
-                print(f"Payment failed for user {user.email}")
-    except Exception as e:
-        print(f"Error handling payment failed: {str(e)}")
+                print(f"Payment failed for user {user.id}")
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('Stripe işleyicisi: payment failed')
+        raise
 

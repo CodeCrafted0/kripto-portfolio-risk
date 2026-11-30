@@ -133,18 +133,15 @@
                 {% if user.subscription_plan.value == 'free' %}
                     <div class="alert alert-info">
                         <h6><i class="bi bi-info-circle"></i> Ücretsiz Plan</h6>
-                        <p class="mb-0">Şu anda ücretsiz plandasınız. Daha fazla özellik için planınızı yükseltin!</p>
+                        <p class="mb-0">Şu anda ücretsiz plandasınız. Günlük analiz hakkınızı artırmak için planınızı yükseltebilirsiniz.</p>
                     </div>
                     <div class="mt-3">
                         <h6>Ücretsiz Plan Özellikleri:</h6>
                         <ul>
-                            <li>Günde 5 portföy analizi</li>
-                            <li>Günde 5 kaldıraç analizi</li>
-                            <li>Günde 5 pozisyon boyutu hesaplama</li>
-                            <li>Temel risk analizi</li>
-                            <li>Limitli Bybit entegrasyonu</li>
+                            <li>Günde toplam 5 analiz</li>
+                            <li>Tüm hesaplama araçları</li>
                         </ul>
-                        <a href="{{ url_for('index') }}" class="btn btn-primary">
+                        <a href="{{ url_for('payment.pricing') }}" class="btn btn-primary">
                             Planı Yükselt
                         </a>
                     </div>

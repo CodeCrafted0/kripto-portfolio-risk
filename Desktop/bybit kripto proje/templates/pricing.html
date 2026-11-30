@@ -90,7 +90,7 @@
         <div class="container">
             <div class="text-center text-white mb-5">
                 <h1 class="display-4 mb-3">Fiyatlandırma Planları</h1>
-                <p class="lead">İhtiyacınıza uygun planı seçin ve profesyonel risk analizine başlayın</p>
+                <p class="lead">İhtiyacınıza uygun planı seçin (deneme sürümü)</p>
             </div>
             
             <div class="row g-4">
@@ -111,11 +111,9 @@
                         </ul>
                         <div class="mt-auto">
                             {% if current_user.is_authenticated %}
-                                {% if plan.plan_id == 'free' %}
-                                    <button class="btn btn-upgrade" disabled>Mevcut Planınız</button>
-                                {% elif current_user.subscription_plan.value == plan.plan_id %}
+                                {% if current_user.subscription_plan.value == plan.plan_id %}
                                     <button class="btn btn-upgrade" disabled>Aktif Plan</button>
-                                {% else %}
+                                {% elif plan.plan_id != 'free' %}
                                     <button class="btn btn-upgrade" onclick="upgradePlan('{{ plan.plan_id }}')">
                                         {% if current_user.subscription_plan.value == 'free' %}Yükselt{% else %}Değiştir{% endif %}
                                     </button>

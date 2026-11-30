@@ -20,7 +20,7 @@
                 <div>
                     <h1 class="mb-0"><i class="bi bi-shield-check"></i> Kripto Portföy Risk Analiz Platformu</h1>
                     <p class="mb-0 mt-2" style="opacity: 0.9; font-size: 0.9rem;">
-                        Profesyonel risk yönetimi ve pozisyon boyutlandırma araçları
+                        Risk ve pozisyon boyutu hesaplayıcı. Yatırım tavsiyesi değildir.
                     </p>
                 </div>
                 <div>
@@ -137,7 +137,7 @@
                                         </datalist>
                                         <label class="mt-2">Miktar</label>
                                         <input type="number" class="form-control coin-amount" placeholder="0.5" step="0.000001" value="0.5">
-                                        <label class="mt-2">Girdi Fiyatı (Opsiyonel)</label>
+                                        <label class="mt-2">Fiyat (borsadan alınamazsa kullanılır)</label>
                                         <input type="number" class="form-control coin-price" placeholder="Auto" step="0.01">
                                     </div>
                                 </div>
@@ -320,7 +320,7 @@
                                 <div class="info-box mb-3">
                                     <strong>📖 Nasıl Çalışır?</strong>
                                     <p class="mb-0">Bybit API key'lerinizi girerek pozisyonlarınızı otomatik çekin. 
-                                    API key'leriniz sadece tarayıcınızda saklanır, hiçbir yere kaydedilmez.</p>
+                                    Anahtarlar istek için sunucuya gönderilir, oturum çerezinizde şifreli tutulur; veritabanına yazılmaz.</p>
                                 </div>
 
                                 <div class="danger-box mb-3">
@@ -348,8 +348,7 @@
                                     <div class="warning-box mb-3">
                                         <strong>⚠️ Güvenlik:</strong>
                                         <ul class="mb-0" style="font-size: 0.9rem;">
-                                            <li>API key'leriniz sadece bu oturumda kullanılır</li>
-                                            <li>Sayfa kapanınca silinir</li>
+                                            <li>Çıkış yapınca veya bağlantıyı kesince silinir</li>
                                             <li>Sadece "Read" izni verin (yazma izni YOK)</li>
                                             <li>IP kısıtlaması ekleyin</li>
                                         </ul>

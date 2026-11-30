@@ -2,7 +2,6 @@
 Risk Analiz Modülü - Portföy risk skorlarını hesaplar
 """
 
-import numpy as np
 from typing import List, Dict, Optional
 from services.bybit_service import BybitService
 
@@ -52,54 +51,29 @@ class RiskAnalyzer:
     
     def calculate_portfolio_volatility(self, portfolio: List[Dict]) -> Optional[float]:
         """
-        Portföy toplam volatilitesi hesapla
+        Coinlerin yıllık volatilitesinin değer ağırlıklı ortalaması.
+
+        Çeşitlendirme etkisini saymaz (bütün coinler birlikte hareket ediyor varsayar),
+        yani üst sınırdır. Tek bir coinin verisi bile yoksa sonuç boş bırakılır.
         """
-        if not portfolio:
-            return None
-        
         total_value = sum(item.get('value', 0) for item in portfolio)
-        if total_value == 0:
+        if total_value <= 0:
             return None
-        
-        # Her coin için volatilite al ve ağırlıklı ortalama hesapla
-        weighted_vol = 0
-        valid_items = 0
-        
+
+        weighted = 0.0
         for item in portfolio:
-            symbol = item.get('symbol', '').upper()
-            value = item.get('value', 0)
-            weight = value / total_value if total_value > 0 else 0
-            
-            if weight > 0:
-                # Basit volatilite tahmini (gerçekte historical data gerekir)
-                vol = self._estimate_volatility(symbol)
-                if vol:
-                    weighted_vol += vol * weight
-                    valid_items += 1
-        
-        return weighted_vol if valid_items > 0 else None
-    
+            if item.get('value', 0) <= 0:
+                continue
+            vol = self._estimate_volatility(item['symbol'])
+            if vol is None:
+                return None
+            weighted += vol * item['value'] / total_value
+        return weighted
+
     def _estimate_volatility(self, symbol: str) -> Optional[float]:
-        """
-        Coin için volatilite tahmini
-        Gerçek uygulamada historical data kullanılmalı
-        """
-        # Popüler coinler için bilinen volatilite aralıkları
-        volatility_map = {
-            'BTC': 60,   # %60 yıllık volatilite
-            'ETH': 80,
-            'BNB': 70,
-            'SOL': 100,
-            'ADA': 90,
-            'XRP': 85,
-            'DOGE': 120,
-            'MATIC': 95,
-            'AVAX': 105,
-            'LINK': 85,
-        }
-        
-        return volatility_map.get(symbol, 85)  # Varsayılan: %85
-    
+        """Son 30 günlük kapanışlardan yıllık volatilite (%); veri yoksa None."""
+        return self.bybit_service.get_historical_volatility(symbol)
+
     def calculate_correlation_risk(self, portfolio: List[Dict]) -> float:
         """
         Korelasyon riski - benzer coinler varsa risk artar
@@ -153,36 +127,32 @@ class RiskAnalyzer:
         else:
             return 30
     
+    WEIGHTS = {'diversification': 0.25, 'volatility': 0.30, 'correlation': 0.20, 'concentration': 0.25}
+
     def calculate_overall_risk_score(self, portfolio: List[Dict]) -> Dict:
         """
-        Genel risk skoru hesapla (1-100)
-        Yüksek skor = yüksek risk
+        Genel risk skoru (0-100, yüksek = riskli).
+
+        Ağırlıklar proje kararıdır, finansal bir standarda dayanmaz. Verisi olmayan
+        bileşen uydurulmaz: hesaptan çıkarılır, adı `missing` listesine yazılır.
         """
-        if not portfolio:
-            return {
-                'overall_score': 50,
-                'diversification_score': 0,
-                'volatility_score': 50,
-                'correlation_risk': 50,
-                'concentration_risk': 50,
-                'risk_level': 'ORTA'
-            }
-        
-        # Alt skorları hesapla
-        diversification = 100 - self.calculate_diversification_score(portfolio)
-        volatility = self.calculate_portfolio_volatility(portfolio) or 50
+        if not any(item.get('value', 0) > 0 for item in portfolio):
+            raise ValueError('Fiyatı bilinen coin yok; risk hesaplanamadı.')
+
+        diversification = self.calculate_diversification_score(portfolio)
+        volatility = self.calculate_portfolio_volatility(portfolio)
         correlation = self.calculate_correlation_risk(portfolio)
         concentration = self.calculate_concentration_risk(portfolio)
-        
-        # Ağırlıklı ortalama
-        overall_score = (
-            diversification * 0.25 +  # %25 ağırlık
-            min(volatility, 100) * 0.30 +  # %30 ağırlık
-            correlation * 0.20 +  # %20 ağırlık
-            concentration * 0.25  # %25 ağırlık
-        )
-        
-        # Risk seviyesi belirle
+        parts = {
+            'diversification': 100 - diversification,
+            'volatility': None if volatility is None else min(volatility, 100),
+            'correlation': correlation,
+            'concentration': concentration,
+        }
+        known = {k: v for k, v in parts.items() if v is not None}
+        overall_score = (sum(v * self.WEIGHTS[k] for k, v in known.items())
+                         / sum(self.WEIGHTS[k] for k in known))
+
         if overall_score >= 75:
             risk_level = 'ÇOK YÜKSEK'
         elif overall_score >= 60:
@@ -193,13 +163,13 @@ class RiskAnalyzer:
             risk_level = 'DÜŞÜK'
         else:
             risk_level = 'ÇOK DÜŞÜK'
-        
+
         return {
             'overall_score': round(overall_score, 2),
-            'diversification_score': round(100 - diversification, 2),
-            'volatility_score': round(min(volatility, 100), 2),
+            'diversification_score': round(diversification, 2),
+            'volatility_score': None if volatility is None else round(min(volatility, 100), 2),
             'correlation_risk': round(correlation, 2),
             'concentration_risk': round(concentration, 2),
-            'risk_level': risk_level
+            'risk_level': risk_level,
+            'missing': [k for k in parts if k not in known],
         }
-
