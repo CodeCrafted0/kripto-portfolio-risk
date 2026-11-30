@@ -32,3 +32,8 @@ test_api.py
 # Deployment
 *.pyc
 
+
+# Yerel veritabanı
+instance/
+*.db
+.pytest_cache/
